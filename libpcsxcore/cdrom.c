@@ -54,7 +54,7 @@
 
 static struct {
 	// unused members maintain savesate compatibility
-	unsigned char unused0;
+	unsigned char SeekResp2Cancelled; // was unused0
 	unsigned char unused1;
 	unsigned char IrqMask;
 	unsigned char unused2;
@@ -693,14 +693,26 @@ static void softReset(void)
 #define CMD_PART2           0x100
 #define CMD_WHILE_NOT_READY 0x200
 
+static void cdrSeekFinish(void)
+{
+	const void *buf;
+
+	SetPlaySeekRead(cdr.StatP, 0);
+	Find_CurTrack(cdr.SetSectorPlay);
+	if (ReadTrack(cdr.SetSectorPlay) && (buf = cdra_getBuffer()))
+		memcpy(cdr.LocL, buf, 8);
+	UpdateSubq(cdr.SetSectorPlay);
+	cdr.DriveState = DRIVESTATE_STANDBY;
+	cdr.TrackChanged = FALSE;
+	cdr.SeekResp2Cancelled = 0;
+}
+
 void cdrInterrupt(void) {
 	int start_rotating = 0;
 	int error = 0;
 	u32 cycles, seekTime = 0;
 	u32 second_resp_time = 0;
-	const void *buf;
 	u8 ParamC;
-	int read_ok;
 	u16 not_ready = 0;
 	u8 IrqStat = Acknowledge;
 	u8 DriveStateOld;
@@ -754,6 +766,13 @@ void cdrInterrupt(void) {
 	case DRIVESTATE_RESCAN_CD:
 		// no disk or busy with the initial scan, allowed cmds are limited
 		not_ready = CMD_WHILE_NOT_READY;
+		break;
+	case DRIVESTATE_SEEK:
+		if (cdr.SeekResp2Cancelled &&
+		    (s32)(psxRegs.cycle - cdr.LastReadSeekCycles) >= 0) {
+			cdrSeekFinish();
+			cdr.Result[0] = cdr.StatP;
+		}
 		break;
 	case DRIVESTATE_PAUSED:
 		if ((u32)(psxRegs.cycle - cdr.LastPauseCycles) > 100000u) {
@@ -1067,6 +1086,7 @@ void cdrInterrupt(void) {
 				seekTime = cdrSeekTime(cdr.SetSector);
 			memcpy(cdr.SetSectorPlay, cdr.SetSector, 4);
 			cdr.DriveState = DRIVESTATE_SEEK;
+			cdr.SeekResp2Cancelled = 0;
 			cdra_prefetch(cdr.SetSectorPlay[0], cdr.SetSectorPlay[1],
 					cdr.SetSectorPlay[2], 0);
 			/*
@@ -1088,17 +1108,9 @@ void cdrInterrupt(void) {
 
 		case CdlSeekL + CMD_PART2:
 		case CdlSeekP + CMD_PART2:
-			SetPlaySeekRead(cdr.StatP, 0);
+			cdrSeekFinish();
 			cdr.Result[0] = cdr.StatP;
 			IrqStat = Complete;
-
-			Find_CurTrack(cdr.SetSectorPlay);
-			read_ok = ReadTrack(cdr.SetSectorPlay);
-			if (read_ok && (buf = cdra_getBuffer()))
-				memcpy(cdr.LocL, buf, 8);
-			UpdateSubq(cdr.SetSectorPlay);
-			cdr.DriveState = DRIVESTATE_STANDBY;
-			cdr.TrackChanged = FALSE;
 			cdr.LastReadSeekCycles = psxRegs.cycle;
 			break;
 
@@ -1245,6 +1257,7 @@ void cdrInterrupt(void) {
 			cdr.SubqForwardSectors = 1;
 			cdr.sectorsRead = 0;
 			cdr.DriveState = DRIVESTATE_SEEK;
+			cdr.SeekResp2Cancelled = 0;
 			cdr.PhysCdPropagations = 0;
 			cdra_prefetch(cdr.SetSectorPlay[0], cdr.SetSectorPlay[1],
 					cdr.SetSectorPlay[2], 0);
@@ -1519,6 +1532,12 @@ void cdrWrite1(unsigned char rt) {
 			// cancel 2nd response
 			CDR_LOG_I("cancel cmd %02x 2nd response\n",
 				  cdr.CmdInProgress & 0xff);
+			// the seek itself still finishes when it was due
+			if (cdr.CmdInProgress == (CdlSeekL | CMD_PART2) ||
+			    cdr.CmdInProgress == (CdlSeekP | CMD_PART2)) {
+				cdr.SeekResp2Cancelled = 1;
+				cdr.LastReadSeekCycles = psxRegs.event_cycles[PSXINT_CDR];
+			}
 			cdr.CmdInProgress = rt;
 			set_event(PSXINT_CDR, 20000);
 		}
